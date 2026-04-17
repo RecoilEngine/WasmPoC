@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::sync::Arc;
 use std::sync::Mutex;
-use wasmtime::{Config, Engine, Instance, LinearMemory, MemoryCreator, MemoryType, Store};
+use wasmtime::{Config, Engine, LinearMemory, MemoryCreator, MemoryType, Store};
 
 #[derive(Component, Debug, Default, Clone, Copy)]
 #[repr(C)]
@@ -182,8 +182,8 @@ fn main() -> Result<()> {
 
     match ARENA.set(Mutex::new(ArenaState {
         dl: dlmalloc::Dlmalloc::new_with_allocator(ArenaAllocator {
-            base: base_ptr,
-            size: ARENA_SIZE,
+            base: unsafe { base_ptr.add(2 * 1024 * 1024) },
+            size: ARENA_SIZE - 2 * 1024 * 1024,
         }),
         sizes: HashMap::new(),
     })) {
@@ -254,9 +254,10 @@ fn main() -> Result<()> {
     println!("Scratch         -> wasm offset {scratch_offset:#x}");
     println!("Entity count    : {entity_count}");
 
-    let page_count = ((ARENA_SIZE + 65535) / 65536) as u32;
+
 
     let mut config = Config::new();
+    config.memory_init_cow(false);
     config.with_host_memory(Arc::new(FixedMemoryCreator {
         ptr: base_ptr,
         len: ARENA_SIZE,
