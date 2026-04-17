@@ -219,17 +219,7 @@ fn main() -> Result<()> {
     let mut vel_offset = 0i32;
     let mut entity_count = 0usize;
 
-    let scratch_ptr: *mut i32 = {
-        let mut arena = ARENA.get().unwrap().lock().unwrap();
-        let (ptr, block_size) = arena
-            .buddy
-            .allocate_layout::<u8>(std::alloc::Layout::from_size_align(4, 8).unwrap())
-            .expect("scratch alloc failed");
-        let p = ptr.as_ptr() as *mut u8;
-        arena.sizes.insert(p as usize, block_size);
-        p as *mut i32
-    };
-    let scratch_offset = wasm_offset(scratch_ptr as *const i32);
+
 
     world
         .query::<(&Position, &Velocity)>()
@@ -244,7 +234,6 @@ fn main() -> Result<()> {
 
     println!("Position column -> wasm offset {pos_offset:#x}");
     println!("Velocity column -> wasm offset {vel_offset:#x}");
-    println!("Scratch         -> wasm offset {scratch_offset:#x}");
     println!("Entity count    : {entity_count}");
 
     let mut config = Config::new();
@@ -295,14 +284,12 @@ fn main() -> Result<()> {
             .get_typed_func::<(i32, i32, f32), ()>(&mut store, "clamp_positions")?
             .call(&mut store, (pos_offset, entity_count as i32, 500.0))?;
 
-        instance
-            .get_typed_func::<(i32, i32, f32, i32), ()>(&mut store, "count_above_x")?
+        let above = instance
+            .get_typed_func::<(i32, i32, f32), i32>(&mut store, "count_above_x")?
             .call(
                 &mut store,
-                (pos_offset, entity_count as i32, 0.0, scratch_offset),
+                (pos_offset, entity_count as i32, 0.0),
             )?;
-
-        let above = unsafe { scratch_ptr.read() };
 
         println!(
             "\n-- Frame {} ---------------------------------------------------",

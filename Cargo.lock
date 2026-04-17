@@ -366,6 +366,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "customizable-buddy"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "905f61e99d85ae0cf3061513c7e109325b3525d8233a17b74a49321c95eb4efa"
+
+[[package]]
 name = "debugid"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -403,17 +409,6 @@ dependencies = [
  "libc",
  "redox_users",
  "winapi",
-]
-
-[[package]]
-name = "dlmalloc"
-version = "0.2.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f5b01c17f85ee988d832c40e549a64bd89ab2c9f8d8a613bdf5122ae507e294"
-dependencies = [
- "cfg-if",
- "libc",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -640,7 +635,7 @@ name = "host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "dlmalloc",
+ "customizable-buddy",
  "flecs_ecs",
  "wasmtime",
 ]
