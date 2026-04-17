@@ -1,0 +1,10 @@
+[package]
+name    = "host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+flecs_ecs = "0.2"
+wasmtime  = "29"
+anyhow    = "1"
+dlmalloc  = "0.2"
