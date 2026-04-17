@@ -1,8 +1,10 @@
 use anyhow::Result;
+use customizable_buddy::{BuddyAllocator, LinkedListBuddy};
 use flecs_ecs::prelude::*;
 use flecs_ecs::sys::*;
 use std::collections::HashMap;
 use std::os::raw::c_void;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Mutex;
 use wasmtime::{Config, Engine, LinearMemory, MemoryCreator, MemoryType, Store};
@@ -21,42 +23,11 @@ struct Velocity {
     y: f32,
 }
 
-struct ArenaAllocator {
-    base: *mut u8,
-    size: usize,
-}
-
-unsafe impl Send for ArenaAllocator {}
-unsafe impl Sync for ArenaAllocator {}
-
-unsafe impl dlmalloc::Allocator for ArenaAllocator {
-    fn alloc(&self, _size: usize) -> (*mut u8, usize, u32) {
-        (self.base, self.size, 0)
-    }
-    fn remap(&self, _ptr: *mut u8, _old: usize, _new: usize, _can_move: bool) -> *mut u8 {
-        std::ptr::null_mut()
-    }
-    fn free_part(&self, _ptr: *mut u8, _old: usize, _new: usize) -> bool {
-        false
-    }
-    fn free(&self, _ptr: *mut u8, _size: usize) -> bool {
-        false
-    }
-    fn can_release_part(&self, _flags: u32) -> bool {
-        false
-    }
-    fn allocates_zeros(&self) -> bool {
-        false
-    }
-    fn page_size(&self) -> usize {
-        4096
-    }
-}
-
-const ALIGN: usize = 8;
+const MIN_ORDER: usize = 4;
+const MAX_ORDER: usize = 24;
 
 struct ArenaState {
-    dl: dlmalloc::Dlmalloc<ArenaAllocator>,
+    buddy: BuddyAllocator<MAX_ORDER, LinkedListBuddy, LinkedListBuddy>,
     sizes: HashMap<usize, usize>,
 }
 
@@ -68,23 +39,25 @@ unsafe extern "C-unwind" fn flecs_malloc(size: ecs_size_t) -> *mut c_void {
         return std::ptr::null_mut();
     }
     let mut arena = ARENA.get().unwrap().lock().unwrap();
-    let ptr = arena.dl.malloc(size as usize, ALIGN);
-    if !ptr.is_null() {
-        arena.sizes.insert(ptr as usize, size as usize);
+    match arena
+        .buddy
+        .allocate_layout(std::alloc::Layout::from_size_align(size as usize, 8).unwrap())
+    {
+        Ok((ptr, block_size)) => {
+            let p = ptr.as_ptr() as *mut u8;
+            arena.sizes.insert(p as usize, block_size);
+            p as *mut c_void
+        }
+        Err(_) => std::ptr::null_mut(),
     }
-    ptr as *mut c_void
 }
 
 unsafe extern "C-unwind" fn flecs_calloc(size: ecs_size_t) -> *mut c_void {
-    if size <= 0 {
-        return std::ptr::null_mut();
-    }
-    let mut arena = ARENA.get().unwrap().lock().unwrap();
-    let ptr = arena.dl.calloc(size as usize, ALIGN);
+    let ptr = flecs_malloc(size);
     if !ptr.is_null() {
-        arena.sizes.insert(ptr as usize, size as usize);
+        std::ptr::write_bytes(ptr as *mut u8, 0, size as usize);
     }
-    ptr as *mut c_void
+    ptr
 }
 
 unsafe extern "C-unwind" fn flecs_realloc(ptr: *mut c_void, size: ecs_size_t) -> *mut c_void {
@@ -97,13 +70,25 @@ unsafe extern "C-unwind" fn flecs_realloc(ptr: *mut c_void, size: ecs_size_t) ->
     }
     let mut arena = ARENA.get().unwrap().lock().unwrap();
     let old_size = arena.sizes.remove(&(ptr as usize)).unwrap_or(0);
-    let new_ptr = arena
-        .dl
-        .realloc(ptr as *mut u8, old_size, ALIGN, size as usize);
-    if !new_ptr.is_null() {
-        arena.sizes.insert(new_ptr as usize, size as usize);
+    let copy_len = std::cmp::min(old_size, size as usize);
+    match arena
+        .buddy
+        .allocate_layout(std::alloc::Layout::from_size_align(size as usize, 8).unwrap())
+    {
+        Ok((new_ptr, block_size)) => {
+            let new_p = new_ptr.as_ptr();
+            std::ptr::copy_nonoverlapping(ptr as *const u8, new_p as *mut u8, copy_len);
+            arena
+                .buddy
+                .deallocate(NonNull::new_unchecked(ptr as *mut u8), old_size);
+            arena.sizes.insert(new_p as usize, block_size);
+            new_p as *mut c_void
+        }
+        Err(_) => {
+            arena.sizes.insert(ptr as usize, old_size);
+            std::ptr::null_mut()
+        }
     }
-    new_ptr as *mut c_void
 }
 
 unsafe extern "C-unwind" fn flecs_free(ptr: *mut c_void) {
@@ -112,7 +97,9 @@ unsafe extern "C-unwind" fn flecs_free(ptr: *mut c_void) {
     }
     let mut arena = ARENA.get().unwrap().lock().unwrap();
     if let Some(old_size) = arena.sizes.remove(&(ptr as usize)) {
-        arena.dl.free(ptr as *mut u8, old_size, ALIGN);
+        arena
+            .buddy
+            .deallocate(NonNull::new_unchecked(ptr as *mut u8), old_size);
     }
 }
 
@@ -180,11 +167,15 @@ fn main() -> Result<()> {
 
     ARENA_BASE.set(base_ptr as usize).unwrap();
 
+    let heap_ptr = NonNull::new(base_ptr).unwrap();
+
+    let mut buddy: BuddyAllocator<MAX_ORDER, LinkedListBuddy, LinkedListBuddy> =
+        BuddyAllocator::new();
+    buddy.init(MIN_ORDER, heap_ptr);
+    unsafe { buddy.transfer(heap_ptr, ARENA_SIZE) };
+
     match ARENA.set(Mutex::new(ArenaState {
-        dl: dlmalloc::Dlmalloc::new_with_allocator(ArenaAllocator {
-            base: unsafe { base_ptr.add(2 * 1024 * 1024) },
-            size: ARENA_SIZE - 2 * 1024 * 1024,
-        }),
+        buddy,
         sizes: HashMap::new(),
     })) {
         Ok(()) => {}
@@ -228,13 +219,15 @@ fn main() -> Result<()> {
     let mut vel_offset = 0i32;
     let mut entity_count = 0usize;
 
-    let scratch_ptr: *mut i32 = unsafe {
+    let scratch_ptr: *mut i32 = {
         let mut arena = ARENA.get().unwrap().lock().unwrap();
-        let ptr = arena.dl.malloc(4, ALIGN) as *mut i32;
-        if !ptr.is_null() {
-            arena.sizes.insert(ptr as usize, 4);
-        }
-        ptr
+        let (ptr, block_size) = arena
+            .buddy
+            .allocate_layout::<u8>(std::alloc::Layout::from_size_align(4, 8).unwrap())
+            .expect("scratch alloc failed");
+        let p = ptr.as_ptr() as *mut u8;
+        arena.sizes.insert(p as usize, block_size);
+        p as *mut i32
     };
     let scratch_offset = wasm_offset(scratch_ptr as *const i32);
 
@@ -253,8 +246,6 @@ fn main() -> Result<()> {
     println!("Velocity column -> wasm offset {vel_offset:#x}");
     println!("Scratch         -> wasm offset {scratch_offset:#x}");
     println!("Entity count    : {entity_count}");
-
-
 
     let mut config = Config::new();
     config.memory_init_cow(false);
@@ -292,7 +283,7 @@ fn main() -> Result<()> {
             );
         });
 
-    for frame in 0..3 {
+    for frame in 0..30 {
         instance
             .get_typed_func::<(i32, i32, i32, f32), ()>(&mut store, "apply_velocity")?
             .call(
