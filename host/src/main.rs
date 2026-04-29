@@ -9,6 +9,37 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use wasmtime::{Config, Engine, LinearMemory, MemoryCreator, MemoryType, Store};
 
+pub const MAX_COLUMNS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ColumnDesc {
+    pub offset: i32,
+    pub size: u32,
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct IterDesc {
+    pub count: u32,
+    pub column_count: u32,
+    pub delta_time: f32,
+    pub result: i32,
+    pub columns: [ColumnDesc; MAX_COLUMNS],
+}
+
+impl Default for IterDesc {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            column_count: 0,
+            delta_time: 0.0,
+            result: 0,
+            columns: [ColumnDesc::default(); MAX_COLUMNS],
+        }
+    }
+}
+
 #[derive(Component, Debug, Default, Clone, Copy)]
 #[repr(C)]
 struct Position {
@@ -142,10 +173,6 @@ unsafe impl MemoryCreator for FixedMemoryCreator {
         _reserved: Option<usize>,
         _guard: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
-        eprintln!(
-            "FixedMemoryCreator::new_memory called, returning ptr={:p}",
-            self.ptr
-        );
         Ok(Box::new(FixedBuffer {
             ptr: self.ptr,
             len: self.len,
@@ -153,11 +180,169 @@ unsafe impl MemoryCreator for FixedMemoryCreator {
     }
 }
 
-fn wasm_offset<T>(ptr: *const T) -> i32 {
-    let base = *ARENA_BASE.get().expect("arena base not set");
-    let addr = ptr as usize;
-    assert!(addr >= base, "pointer is not inside the arena");
-    (addr - base) as i32
+struct PendingSystem {
+    query_str: String,
+    callback_name: String,
+}
+
+struct ResolvedSystem {
+    query: *mut ecs_query_t,
+    callback_name: String,
+    scratch_ptr: i32,
+}
+unsafe impl Send for ResolvedSystem {}
+unsafe impl Sync for ResolvedSystem {}
+
+pub struct HostData {
+    pending: Vec<PendingSystem>,
+}
+
+fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
+    let mut linker = wasmtime::Linker::new(engine);
+
+    linker
+        .func_wrap::<_, ()>("env", "abort", |_: i32, _: i32, _: i32, _: i32| {
+            eprintln!("guest called abort");
+            std::process::abort();
+        })
+        .unwrap();
+
+    linker
+        .func_wrap(
+            "env",
+            "host_register_system",
+            |mut caller: wasmtime::Caller<HostData>,
+             qp: i32,
+             ql: i32,
+             cp: i32,
+             cl: i32| {
+                let mem = caller
+                    .get_export("memory")
+                    .unwrap()
+                    .into_memory()
+                    .unwrap();
+                let data = mem.data(&caller);
+                let qs =
+                    String::from_utf8_lossy(&data[qp as usize..(qp + ql) as usize]).into_owned();
+                let cs =
+                    String::from_utf8_lossy(&data[cp as usize..(cp + cl) as usize]).into_owned();
+                caller.data_mut().pending.push(PendingSystem {
+                    query_str: qs,
+                    callback_name: cs,
+                });
+            },
+        )
+        .unwrap();
+
+    linker
+}
+
+fn alloc_scratch_in_arena() -> i32 {
+    let mut arena = ARENA.get().unwrap().lock().unwrap();
+    let layout =
+        std::alloc::Layout::from_size_align(std::mem::size_of::<IterDesc>(), 8).unwrap();
+    let ptr = arena.buddy.allocate_layout(layout).unwrap().0;
+    let base = *ARENA_BASE.get().unwrap();
+    (ptr.as_ptr() as *const u8 as usize - base) as i32
+}
+
+fn build_component_map(world: &World) -> HashMap<String, ecs_entity_t> {
+    let mut map = HashMap::new();
+    map.insert(
+        "Position".to_string(),
+        <Position as flecs_ecs::core::ComponentId>::entity_id(world),
+    );
+    map.insert(
+        "Velocity".to_string(),
+        <Velocity as flecs_ecs::core::ComponentId>::entity_id(world),
+    );
+    map
+}
+
+fn resolve_systems(
+    pending: Vec<PendingSystem>,
+    world: &World,
+    components: &HashMap<String, ecs_entity_t>,
+) -> Vec<ResolvedSystem> {
+    let world_ptr = (&world).world_ptr_mut();
+    let mut out = Vec::new();
+    for ps in pending {
+        let query = unsafe {
+            let mut desc: ecs_query_desc_t = std::mem::zeroed();
+            for (i, name) in ps.query_str.split(',').enumerate() {
+                let name = name.trim();
+                let &id = components
+                    .get(name)
+                    .unwrap_or_else(|| panic!("unknown component: {}", name));
+                desc.terms[i].id = id;
+            }
+            ecs_query_init(world_ptr, &desc)
+        };
+        assert!(
+            !query.is_null(),
+            "failed to compile query: {}",
+            ps.query_str
+        );
+        let scratch_ptr = alloc_scratch_in_arena();
+        out.push(ResolvedSystem {
+            query,
+            callback_name: ps.callback_name,
+            scratch_ptr,
+        });
+    }
+    out
+}
+
+unsafe fn run_systems(
+    world: &World,
+    systems: &[ResolvedSystem],
+    store: &mut Store<HostData>,
+    instance: &wasmtime::Instance,
+    wasm_base: usize,
+    dt: f32,
+) -> Result<Vec<i32>> {
+    let world_ptr = (&world).world_ptr();
+    let mut results = Vec::with_capacity(systems.len());
+
+    for sys in systems {
+        let cb = instance.get_typed_func::<i32, ()>(&mut *store, &sys.callback_name)?;
+
+        let mut it = ecs_query_iter(world_ptr, sys.query);
+        let mut sys_result = 0i32;
+
+        while ecs_query_next(&mut it) {
+            let field_count = (it.field_count as usize).min(MAX_COLUMNS);
+            let mut desc = IterDesc {
+                count: it.count as u32,
+                column_count: field_count as u32,
+                delta_time: dt,
+                result: 0,
+                columns: [ColumnDesc::default(); MAX_COLUMNS],
+            };
+
+            for col in 0..field_count {
+                let raw_ptr =
+                    unsafe { ecs_field_w_size(&it as *const _, 0, col as i8) } as usize;
+                if raw_ptr != 0 {
+                    let elem_sz =
+                        unsafe { ecs_field_size(&it as *const _, col as i8) } as u32;
+                    desc.columns[col] = ColumnDesc {
+                        offset: (raw_ptr - wasm_base) as i32,
+                        size: elem_sz,
+                    };
+                }
+            }
+
+            let scratch_host = (wasm_base + sys.scratch_ptr as usize) as *mut IterDesc;
+            scratch_host.write(desc);
+
+            cb.call(&mut *store, sys.scratch_ptr)?;
+
+            sys_result += (*scratch_host).result;
+        }
+        results.push(sys_result);
+    }
+    Ok(results)
 }
 
 fn main() -> Result<()> {
@@ -215,27 +400,6 @@ fn main() -> Result<()> {
         .set(Position { x: 50.0, y: 50.0 })
         .set(Velocity { x: 1.5, y: -1.5 });
 
-    let mut pos_offset = 0i32;
-    let mut vel_offset = 0i32;
-    let mut entity_count = 0usize;
-
-
-
-    world
-        .query::<(&Position, &Velocity)>()
-        .build()
-        .each_iter(|it, i, (pos, vel)| {
-            if usize::from(i) == 0 {
-                pos_offset = wasm_offset(pos as *const Position);
-                vel_offset = wasm_offset(vel as *const Velocity);
-                entity_count = it.count();
-            }
-        });
-
-    println!("Position column -> wasm offset {pos_offset:#x}");
-    println!("Velocity column -> wasm offset {vel_offset:#x}");
-    println!("Entity count    : {entity_count}");
-
     let mut config = Config::new();
     config.memory_init_cow(false);
     config.with_host_memory(Arc::new(FixedMemoryCreator {
@@ -246,10 +410,11 @@ fn main() -> Result<()> {
     let engine = Engine::new(&config)?;
     let module =
         wasmtime::Module::from_file(&engine, "target/wasm32-unknown-unknown/release/guest.wasm")?;
-    let mut store = Store::new(&engine, ());
+    let mut store = Store::new(&engine, HostData { pending: vec![] });
 
-    let linker = wasmtime::Linker::new(&engine);
+    let linker = make_linker(&engine);
     let instance = linker.instantiate(&mut store, &module)?;
+
     let memory = instance
         .get_memory(&mut store, "memory")
         .expect("module exports a memory");
@@ -259,7 +424,14 @@ fn main() -> Result<()> {
         base_ptr
     );
 
-    let dt = 0.016_f32;
+    if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, "init") {
+        f.call(&mut store, ())?;
+    }
+
+    let pending = std::mem::take(&mut store.data_mut().pending);
+    let components = build_component_map(&world);
+    let systems = resolve_systems(pending, &world, &components);
+    let wasm_base = base_ptr as usize;
 
     println!("\n-- Before ---------------------------------------------------");
     world
@@ -272,24 +444,14 @@ fn main() -> Result<()> {
             );
         });
 
+    let dt = 0.016_f32;
+    let entity_count = 5usize;
+
     for frame in 0..30 {
-        instance
-            .get_typed_func::<(i32, i32, i32, f32), ()>(&mut store, "apply_velocity")?
-            .call(
-                &mut store,
-                (pos_offset, vel_offset, entity_count as i32, dt),
-            )?;
+        let sys_results =
+            unsafe { run_systems(&world, &systems, &mut store, &instance, wasm_base, dt)? };
 
-        instance
-            .get_typed_func::<(i32, i32, f32), ()>(&mut store, "clamp_positions")?
-            .call(&mut store, (pos_offset, entity_count as i32, 500.0))?;
-
-        let above = instance
-            .get_typed_func::<(i32, i32, f32), i32>(&mut store, "count_above_x")?
-            .call(
-                &mut store,
-                (pos_offset, entity_count as i32, 0.0),
-            )?;
+        let above = sys_results[2] as usize;
 
         println!(
             "\n-- Frame {} ---------------------------------------------------",
