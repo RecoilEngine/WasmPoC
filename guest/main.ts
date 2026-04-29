@@ -1,5 +1,23 @@
 import { Position, Velocity } from "./types";
 
+@external("env", "host_register_component")
+declare function host_register_component(
+  name_ptr: usize,
+  name_len: i32,
+  size: i32,
+  alignment: i32,
+): i32;
+
+@external("env", "host_create_entity")
+declare function host_create_entity(): i32;
+
+@external("env", "host_set_component")
+declare function host_set_component(
+  entity: i32,
+  comp_id: i32,
+  data_ptr: usize,
+): void;
+
 @external("env", "host_register_system")
 declare function host_register_system(
   query_ptr: usize,
@@ -32,6 +50,7 @@ function setResult(iter: usize, val: i32): void {
 }
 
 const STR_BASE: usize = 0x100000;
+const DATA_SCRATCH: usize = 0x101000;
 var strNext: usize = 0;
 
 function writeAscii(str: string): usize {
@@ -43,6 +62,11 @@ function writeAscii(str: string): usize {
   return ptr;
 }
 
+function registerComponent(name: string, size: i32, alignment: i32): i32 {
+  const p = writeAscii(name);
+  return host_register_component(p, name.length, size, alignment);
+}
+
 function registerSystem(query: string, callback: string): void {
   const qp = writeAscii(query);
   const ql = query.length;
@@ -51,7 +75,26 @@ function registerSystem(query: string, callback: string): void {
   host_register_system(qp, ql, cp, cl);
 }
 
+function spawn(posComp: i32, velComp: i32, px: f32, py: f32, vx: f32, vy: f32): void {
+  const e = host_create_entity();
+  store<f32>(DATA_SCRATCH, px);
+  store<f32>(DATA_SCRATCH + 4, py);
+  host_set_component(e, posComp, DATA_SCRATCH);
+  store<f32>(DATA_SCRATCH, vx);
+  store<f32>(DATA_SCRATCH + 4, vy);
+  host_set_component(e, velComp, DATA_SCRATCH);
+}
+
 export function init(): void {
+  const posComp = registerComponent("Position", 8, 4);
+  const velComp = registerComponent("Velocity", 8, 4);
+
+  spawn(posComp, velComp, 10.0, 5.0, 1.0, 0.5);
+  spawn(posComp, velComp, -3.0, 20.0, -2.0, 1.0);
+  spawn(posComp, velComp, 600.0, 0.0, 5.0, 0.0);
+  spawn(posComp, velComp, 0.0, -10.0, 0.0, 3.0);
+  spawn(posComp, velComp, 50.0, 50.0, 1.5, -1.5);
+
   registerSystem("Position, Velocity", "apply_velocity");
   registerSystem("Position", "clamp_positions");
   registerSystem("Position", "count_above_x");

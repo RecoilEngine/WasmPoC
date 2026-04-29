@@ -3,6 +3,7 @@ use customizable_buddy::{BuddyAllocator, LinkedListBuddy};
 use flecs_ecs::prelude::*;
 use flecs_ecs::sys::*;
 use std::collections::HashMap;
+use std::ffi::{c_char, CString};
 use std::os::raw::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -38,20 +39,6 @@ impl Default for IterDesc {
             columns: [ColumnDesc::default(); MAX_COLUMNS],
         }
     }
-}
-
-#[derive(Component, Debug, Default, Clone, Copy)]
-#[repr(C)]
-struct Position {
-    x: f32,
-    y: f32,
-}
-
-#[derive(Component, Debug, Default, Clone, Copy)]
-#[repr(C)]
-struct Velocity {
-    x: f32,
-    y: f32,
 }
 
 const MIN_ORDER: usize = 4;
@@ -180,8 +167,18 @@ unsafe impl MemoryCreator for FixedMemoryCreator {
     }
 }
 
+struct PendingComponent {
+    name: String,
+    size: i32,
+    alignment: i32,
+}
+
+struct PendingEntity {
+    components: Vec<(usize, Vec<u8>)>,
+}
+
 struct PendingSystem {
-    query_str: String,
+    query_expr: String,
     callback_name: String,
 }
 
@@ -193,8 +190,11 @@ struct ResolvedSystem {
 unsafe impl Send for ResolvedSystem {}
 unsafe impl Sync for ResolvedSystem {}
 
-pub struct HostData {
-    pending: Vec<PendingSystem>,
+struct HostData {
+    pending_components: Vec<PendingComponent>,
+    pending_entities: Vec<PendingEntity>,
+    current_entity: Option<PendingEntity>,
+    pending_systems: Vec<PendingSystem>,
 }
 
 fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
@@ -210,24 +210,104 @@ fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
     linker
         .func_wrap(
             "env",
+            "host_register_component",
+            |mut caller: wasmtime::Caller<HostData>,
+             np: i32,
+             nl: i32,
+             size: i32,
+             align: i32|
+             -> i32 {
+                let name: String = {
+                    let mem = caller
+                        .get_export("memory")
+                        .unwrap()
+                        .into_memory()
+                        .unwrap();
+                    let data = mem.data(&caller);
+                    String::from_utf8_lossy(&data[np as usize..(np + nl) as usize]).into_owned()
+                };
+                let handle = caller.data().pending_components.len() as i32;
+                caller.data_mut().pending_components.push(PendingComponent {
+                    name,
+                    size,
+                    alignment: align,
+                });
+                handle
+            },
+        )
+        .unwrap();
+
+    linker
+        .func_wrap(
+            "env",
+            "host_create_entity",
+            |mut caller: wasmtime::Caller<HostData>| -> i32 {
+                if let Some(ent) = caller.data_mut().current_entity.take() {
+                    caller.data_mut().pending_entities.push(ent);
+                }
+                let handle = caller.data().pending_entities.len() as i32;
+                caller.data_mut().current_entity = Some(PendingEntity {
+                    components: Vec::new(),
+                });
+                handle
+            },
+        )
+        .unwrap();
+
+    linker
+        .func_wrap(
+            "env",
+            "host_set_component",
+            |mut caller: wasmtime::Caller<HostData>,
+             _entity: i32,
+             comp_handle: i32,
+             data_ptr: i32| {
+                let comp_idx = comp_handle as usize;
+                let size = caller.data().pending_components[comp_idx].size as usize;
+                let mut buf = vec![0u8; size];
+                {
+                    let mem = caller
+                        .get_export("memory")
+                        .unwrap()
+                        .into_memory()
+                        .unwrap();
+                    let data = mem.data(&caller);
+                    buf.copy_from_slice(&data[data_ptr as usize..(data_ptr as usize + size)]);
+                }
+                if let Some(ref mut ent) = caller.data_mut().current_entity {
+                    ent.components.push((comp_idx, buf));
+                }
+            },
+        )
+        .unwrap();
+
+    linker
+        .func_wrap(
+            "env",
             "host_register_system",
             |mut caller: wasmtime::Caller<HostData>,
              qp: i32,
              ql: i32,
              cp: i32,
              cl: i32| {
-                let mem = caller
-                    .get_export("memory")
-                    .unwrap()
-                    .into_memory()
-                    .unwrap();
-                let data = mem.data(&caller);
-                let qs =
-                    String::from_utf8_lossy(&data[qp as usize..(qp + ql) as usize]).into_owned();
-                let cs =
-                    String::from_utf8_lossy(&data[cp as usize..(cp + cl) as usize]).into_owned();
-                caller.data_mut().pending.push(PendingSystem {
-                    query_str: qs,
+                if let Some(ent) = caller.data_mut().current_entity.take() {
+                    caller.data_mut().pending_entities.push(ent);
+                }
+                let (qs, cs): (String, String) = {
+                    let mem = caller
+                        .get_export("memory")
+                        .unwrap()
+                        .into_memory()
+                        .unwrap();
+                    let data = mem.data(&caller);
+                    let qs = String::from_utf8_lossy(&data[qp as usize..(qp + ql) as usize])
+                        .into_owned();
+                    let cs = String::from_utf8_lossy(&data[cp as usize..(cp + cl) as usize])
+                        .into_owned();
+                    (qs, cs)
+                };
+                caller.data_mut().pending_systems.push(PendingSystem {
+                    query_expr: qs,
                     callback_name: cs,
                 });
             },
@@ -246,62 +326,106 @@ fn alloc_scratch_in_arena() -> i32 {
     (ptr.as_ptr() as *const u8 as usize - base) as i32
 }
 
-fn build_component_map(world: &World) -> HashMap<String, ecs_entity_t> {
-    let mut map = HashMap::new();
-    map.insert(
-        "Position".to_string(),
-        <Position as flecs_ecs::core::ComponentId>::entity_id(world),
-    );
-    map.insert(
-        "Velocity".to_string(),
-        <Velocity as flecs_ecs::core::ComponentId>::entity_id(world),
-    );
-    map
+struct ResolvedWorld {
+    systems: Vec<ResolvedSystem>,
+    debug_query: *mut ecs_query_t,
+    _component_ids: Vec<u64>,
+    _component_sizes: HashMap<u64, usize>,
 }
 
-fn resolve_systems(
-    pending: Vec<PendingSystem>,
-    world: &World,
-    components: &HashMap<String, ecs_entity_t>,
-) -> Vec<ResolvedSystem> {
-    let world_ptr = (&world).world_ptr_mut();
-    let mut out = Vec::new();
-    for ps in pending {
+fn process_pending(
+    data: HostData,
+    world_ptr: *mut ecs_world_t,
+) -> ResolvedWorld {
+    let mut component_ids = Vec::new();
+    let mut component_sizes = HashMap::new();
+
+    for pc in &data.pending_components {
+        let name_cstr = CString::new(&*pc.name).unwrap();
+        unsafe {
+            let mut ent_desc: ecs_entity_desc_t = std::mem::zeroed();
+            ent_desc.name = name_cstr.as_ptr();
+            ent_desc.use_low_id = true;
+            let entity_id = ecs_entity_init(world_ptr, &ent_desc);
+
+            let mut comp_desc: ecs_component_desc_t = std::mem::zeroed();
+            comp_desc.entity = entity_id;
+            comp_desc.type_.size = pc.size;
+            comp_desc.type_.alignment = pc.alignment;
+            let comp_id = ecs_component_init(world_ptr, &comp_desc);
+
+            component_ids.push(comp_id);
+            component_sizes.insert(comp_id, pc.size as usize);
+        }
+    }
+
+    let mut all_entities = data.pending_entities;
+    if let Some(ent) = data.current_entity {
+        all_entities.push(ent);
+    }
+
+    for pe in &all_entities {
+        unsafe {
+            let desc: ecs_entity_desc_t = std::mem::zeroed();
+            let entity_id = ecs_entity_init(world_ptr, &desc);
+            for (comp_idx, comp_data) in &pe.components {
+                let comp_id = component_ids[*comp_idx];
+                let size = component_sizes[&comp_id];
+                ecs_set_id(
+                    world_ptr,
+                    entity_id,
+                    comp_id,
+                    size,
+                    comp_data.as_ptr() as *const c_void,
+                );
+            }
+        }
+    }
+
+    let mut systems = Vec::new();
+    for ps in &data.pending_systems {
         let query = unsafe {
             let mut desc: ecs_query_desc_t = std::mem::zeroed();
-            for (i, name) in ps.query_str.split(',').enumerate() {
-                let name = name.trim();
-                let &id = components
-                    .get(name)
-                    .unwrap_or_else(|| panic!("unknown component: {}", name));
-                desc.terms[i].id = id;
-            }
+            let expr_cstr = CString::new(&*ps.query_expr).unwrap();
+            desc.expr = expr_cstr.as_ptr();
             ecs_query_init(world_ptr, &desc)
         };
         assert!(
             !query.is_null(),
             "failed to compile query: {}",
-            ps.query_str
+            ps.query_expr
         );
         let scratch_ptr = alloc_scratch_in_arena();
-        out.push(ResolvedSystem {
+        systems.push(ResolvedSystem {
             query,
-            callback_name: ps.callback_name,
+            callback_name: ps.callback_name.clone(),
             scratch_ptr,
         });
     }
-    out
+
+    let debug_query = unsafe {
+        let expr = b"Position, Velocity\0";
+        let mut desc: ecs_query_desc_t = std::mem::zeroed();
+        desc.expr = expr.as_ptr() as *const c_char;
+        ecs_query_init(world_ptr, &desc)
+    };
+
+    ResolvedWorld {
+        systems,
+        debug_query,
+        _component_ids: component_ids,
+        _component_sizes: component_sizes,
+    }
 }
 
 unsafe fn run_systems(
-    world: &World,
+    world_ptr: *mut ecs_world_t,
     systems: &[ResolvedSystem],
     store: &mut Store<HostData>,
     instance: &wasmtime::Instance,
     wasm_base: usize,
     dt: f32,
 ) -> Result<Vec<i32>> {
-    let world_ptr = (&world).world_ptr();
     let mut results = Vec::with_capacity(systems.len());
 
     for sys in systems {
@@ -321,11 +445,9 @@ unsafe fn run_systems(
             };
 
             for col in 0..field_count {
-                let raw_ptr =
-                    unsafe { ecs_field_w_size(&it as *const _, 0, col as i8) } as usize;
+                let raw_ptr = ecs_field_w_size(&it as *const _, 0, col as i8) as usize;
                 if raw_ptr != 0 {
-                    let elem_sz =
-                        unsafe { ecs_field_size(&it as *const _, col as i8) } as u32;
+                    let elem_sz = ecs_field_size(&it as *const _, col as i8) as u32;
                     desc.columns[col] = ColumnDesc {
                         offset: (raw_ptr - wasm_base) as i32,
                         size: elem_sz,
@@ -345,19 +467,41 @@ unsafe fn run_systems(
     Ok(results)
 }
 
+unsafe fn print_entities(world_ptr: *mut ecs_world_t, debug_query: *mut ecs_query_t) {
+    let mut it = ecs_query_iter(world_ptr, debug_query);
+    while ecs_query_next(&mut it) {
+        let pos_base = ecs_field_w_size(&it as *const _, 0, 0) as usize;
+        let vel_base = ecs_field_w_size(&it as *const _, 0, 1) as usize;
+        for i in 0..it.count as usize {
+            let p = (pos_base + i * 8) as *const f32;
+            let v = (vel_base + i * 8) as *const f32;
+            println!(
+                "  pos=({:7.2}, {:7.2})  vel=({:.2}, {:.2})",
+                *p,
+                *p.add(1),
+                *v,
+                *v.add(1)
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     const ARENA_SIZE: usize = 8 * 1024 * 1024;
+    const WASM_RESERVE: usize = 2 * 1024 * 1024;
     let mut backing: Vec<u8> = vec![0u8; ARENA_SIZE];
     let base_ptr = backing.as_mut_ptr();
 
     ARENA_BASE.set(base_ptr as usize).unwrap();
 
-    let heap_ptr = NonNull::new(base_ptr).unwrap();
+    let flecs_base = unsafe { base_ptr.add(WASM_RESERVE) };
+    let flecs_size = ARENA_SIZE - WASM_RESERVE;
+    let heap_ptr = NonNull::new(flecs_base).unwrap();
 
     let mut buddy: BuddyAllocator<MAX_ORDER, LinkedListBuddy, LinkedListBuddy> =
         BuddyAllocator::new();
     buddy.init(MIN_ORDER, heap_ptr);
-    unsafe { buddy.transfer(heap_ptr, ARENA_SIZE) };
+    unsafe { buddy.transfer(heap_ptr, flecs_size) };
 
     match ARENA.set(Mutex::new(ArenaState {
         buddy,
@@ -378,27 +522,7 @@ fn main() -> Result<()> {
     }
 
     let world = World::new();
-
-    world
-        .entity()
-        .set(Position { x: 10.0, y: 5.0 })
-        .set(Velocity { x: 1.0, y: 0.5 });
-    world
-        .entity()
-        .set(Position { x: -3.0, y: 20.0 })
-        .set(Velocity { x: -2.0, y: 1.0 });
-    world
-        .entity()
-        .set(Position { x: 600.0, y: 0.0 })
-        .set(Velocity { x: 5.0, y: 0.0 });
-    world
-        .entity()
-        .set(Position { x: 0.0, y: -10.0 })
-        .set(Velocity { x: 0.0, y: 3.0 });
-    world
-        .entity()
-        .set(Position { x: 50.0, y: 50.0 })
-        .set(Velocity { x: 1.5, y: -1.5 });
+    let world_ptr = (&world).world_ptr_mut();
 
     let mut config = Config::new();
     config.memory_init_cow(false);
@@ -410,7 +534,15 @@ fn main() -> Result<()> {
     let engine = Engine::new(&config)?;
     let module =
         wasmtime::Module::from_file(&engine, "target/wasm32-unknown-unknown/release/guest.wasm")?;
-    let mut store = Store::new(&engine, HostData { pending: vec![] });
+    let mut store = Store::new(
+        &engine,
+        HostData {
+            pending_components: Vec::new(),
+            pending_entities: Vec::new(),
+            current_entity: None,
+            pending_systems: Vec::new(),
+        },
+    );
 
     let linker = make_linker(&engine);
     let instance = linker.instantiate(&mut store, &module)?;
@@ -428,28 +560,35 @@ fn main() -> Result<()> {
         f.call(&mut store, ())?;
     }
 
-    let pending = std::mem::take(&mut store.data_mut().pending);
-    let components = build_component_map(&world);
-    let systems = resolve_systems(pending, &world, &components);
+    let host_data = std::mem::replace(
+        &mut *store.data_mut(),
+        HostData {
+            pending_components: Vec::new(),
+            pending_entities: Vec::new(),
+            current_entity: None,
+            pending_systems: Vec::new(),
+        },
+    );
+    let resolved = process_pending(host_data, world_ptr);
     let wasm_base = base_ptr as usize;
 
     println!("\n-- Before ---------------------------------------------------");
-    world
-        .query::<(&Position, &Velocity)>()
-        .build()
-        .each(|(p, v)| {
-            println!(
-                "  pos=({:7.2}, {:7.2})  vel=({:.2}, {:.2})",
-                p.x, p.y, v.x, v.y
-            );
-        });
+    unsafe { print_entities(world_ptr, resolved.debug_query) };
 
     let dt = 0.016_f32;
     let entity_count = 5usize;
 
     for frame in 0..30 {
-        let sys_results =
-            unsafe { run_systems(&world, &systems, &mut store, &instance, wasm_base, dt)? };
+        let sys_results = unsafe {
+            run_systems(
+                world_ptr,
+                &resolved.systems,
+                &mut store,
+                &instance,
+                wasm_base,
+                dt,
+            )?
+        };
 
         let above = sys_results[2] as usize;
 
@@ -458,15 +597,7 @@ fn main() -> Result<()> {
             frame + 1
         );
         println!("  entities with x > 0: {above}/{entity_count}");
-        world
-            .query::<(&Position, &Velocity)>()
-            .build()
-            .each(|(p, v)| {
-                println!(
-                    "  pos=({:7.2}, {:7.2})  vel=({:.2}, {:.2})",
-                    p.x, p.y, v.x, v.y
-                );
-            });
+        unsafe { print_entities(world_ptr, resolved.debug_query) };
     }
 
     println!("\nDone. Zero copies between ECS and Wasm at any point.");
