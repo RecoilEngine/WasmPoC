@@ -25,6 +25,10 @@ declare function host_register_system(
   cb_ptr: usize,
   cb_len: i32,
 ): void;
+
+@external("env", "host_log")
+declare function host_log(ptr: usize, len: i32): void;
+
 @external("env", "host_malloc")
 declare function host_malloc(size: i32): usize;
 
@@ -91,8 +95,19 @@ function registerSystem(query: string, callback: string): void {
   scope.freeAll();
 }
 
-function spawn(posComp: i32, velComp: i32, px: f32, py: f32, vx: f32, vy: f32): void {
+export function log(msg: string): void {
+  const scope = new ScopedAllocator();
+  const p = scope.writeAscii(msg);
+  host_log(p, msg.length);
+  scope.freeAll();
+}
+
+function spawn(posComp: i32, velComp: i32, px: f32, py: f32, vx: f32, vy: f32, tagEnemy: i32 = -1): void {
   const e = host_create_entity();
+  
+  if (tagEnemy !== -1) {
+    host_set_component(e, tagEnemy, 0);
+  }
   
   const scratch = host_malloc(8); // 8 bytes for 2 floats
   store<f32>(scratch, px);
@@ -106,19 +121,27 @@ function spawn(posComp: i32, velComp: i32, px: f32, py: f32, vx: f32, vy: f32): 
   host_free(scratch);
 }
 
-export function init(): void {
-  const posComp = registerComponent("Position", 8, 4);
-  const velComp = registerComponent("Velocity", 8, 4);
+var g_posComp: i32 = 0;
+var g_velComp: i32 = 0;
+var g_tagEnemy: i32 = 0;
 
-  spawn(posComp, velComp, 10.0, 5.0, 1.0, 0.5);
-  spawn(posComp, velComp, -3.0, 20.0, -2.0, 1.0);
-  spawn(posComp, velComp, 600.0, 0.0, 5.0, 0.0);
-  spawn(posComp, velComp, 0.0, -10.0, 0.0, 3.0);
-  spawn(posComp, velComp, 50.0, 50.0, 1.5, -1.5);
+export function init(): void {
+  g_posComp = registerComponent("Position", 8, 4);
+  g_velComp = registerComponent("Velocity", 8, 4);
+  g_tagEnemy = registerComponent("Enemy", 0, 1); // Size 0 is a Tag in Flecs!
+
+  spawn(g_posComp, g_velComp, 10.0, 5.0, 1.0, 0.5);
+  spawn(g_posComp, g_velComp, -3.0, 20.0, -2.0, 480.0, g_tagEnemy); // Fast enemy moving up!
+  spawn(g_posComp, g_velComp, 600.0, 0.0, 5.0, 0.0);
+  spawn(g_posComp, g_velComp, 0.0, -10.0, 0.0, 3.0);
+  spawn(g_posComp, g_velComp, 50.0, 50.0, 1.5, -1.5, g_tagEnemy); // Another enemy
+
+  log("Wasm Init Complete! Spawning 5 entities, 2 are Enemies.");
 
   registerSystem("Position, Velocity", "apply_velocity");
   registerSystem("Position", "clamp_positions");
   registerSystem("Position", "count_above_x");
+  registerSystem("Position, Enemy", "enemy_logic");
 }
 
 export function apply_velocity(iter_ptr: i32): void {
@@ -160,4 +183,25 @@ export function count_above_x(iter_ptr: i32): void {
     if (p.x > 0.0) n++;
   }
   setResult(iter, n);
+}
+
+export function enemy_logic(iter_ptr: i32): void {
+  const iter = <usize>iter_ptr;
+  const count = getCount(iter);
+  const pos_base = getColOffset(iter, 0);
+
+  for (let i: u32 = 0; i < count; i++) {
+    const p = Position.at(pos_base, <i32>i);
+    
+    // If an enemy reaches the top bound
+    if (p.y > 450.0) {
+      log("Enemy reached the top! Wasm is spawning a particle entity...");
+      
+      // Spawn a new particle!
+      spawn(g_posComp, g_velComp, p.x, p.y - 10.0, 0.0, -50.0);
+      
+      // Reset enemy so it doesn't spam
+      p.y = 0.0;
+    }
+  }
 }

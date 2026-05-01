@@ -167,16 +167,19 @@ unsafe impl MemoryCreator for FixedMemoryCreator {
     }
 }
 
+#[derive(Clone)]
 struct PendingComponent {
     name: String,
     size: i32,
     alignment: i32,
 }
 
+#[derive(Clone)]
 struct PendingEntity {
     components: Vec<(usize, Vec<u8>)>,
 }
 
+#[derive(Clone)]
 struct PendingSystem {
     query_expr: String,
     callback_name: String,
@@ -190,6 +193,7 @@ struct ResolvedSystem {
 unsafe impl Send for ResolvedSystem {}
 unsafe impl Sync for ResolvedSystem {}
 
+#[derive(Clone)]
 struct HostData {
     pending_components: Vec<PendingComponent>,
     pending_entities: Vec<PendingEntity>,
@@ -227,6 +231,19 @@ fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
             let actual_ptr = (base + ptr_offset as usize) as *mut c_void;
             unsafe { flecs_free(actual_ptr) };
         })
+        .unwrap();
+
+    linker
+        .func_wrap(
+            "env",
+            "host_log",
+            |mut caller: wasmtime::Caller<HostData>, ptr: i32, len: i32| {
+                let mem = caller.get_export("memory").unwrap().into_memory().unwrap();
+                let data = mem.data(&caller);
+                let msg = String::from_utf8_lossy(&data[ptr as usize..(ptr + len) as usize]);
+                println!("[WASM] {}", msg);
+            },
+        )
         .unwrap();
 
     linker
@@ -356,7 +373,7 @@ struct ResolvedWorld {
 }
 
 fn process_pending(
-    data: HostData,
+    mut data: HostData,
     world_ptr: *mut ecs_world_t,
 ) -> ResolvedWorld {
     let mut component_ids = Vec::new();
@@ -381,28 +398,7 @@ fn process_pending(
         }
     }
 
-    let mut all_entities = data.pending_entities;
-    if let Some(ent) = data.current_entity {
-        all_entities.push(ent);
-    }
-
-    for pe in &all_entities {
-        unsafe {
-            let desc: ecs_entity_desc_t = std::mem::zeroed();
-            let entity_id = ecs_entity_init(world_ptr, &desc);
-            for (comp_idx, comp_data) in &pe.components {
-                let comp_id = component_ids[*comp_idx];
-                let size = component_sizes[&comp_id];
-                ecs_set_id(
-                    world_ptr,
-                    entity_id,
-                    comp_id,
-                    size,
-                    comp_data.as_ptr() as *const c_void,
-                );
-            }
-        }
-    }
+    flush_entities(&mut data, world_ptr, &component_ids, &component_sizes);
 
     let mut systems = Vec::new();
     for ps in &data.pending_systems {
@@ -437,6 +433,40 @@ fn process_pending(
         debug_query,
         _component_ids: component_ids,
         _component_sizes: component_sizes,
+    }
+}
+
+fn flush_entities(
+    data: &mut HostData,
+    world_ptr: *mut ecs_world_t,
+    component_ids: &[u64],
+    component_sizes: &HashMap<u64, usize>,
+) {
+    let mut all_entities = std::mem::take(&mut data.pending_entities);
+    if let Some(ent) = data.current_entity.take() {
+        all_entities.push(ent);
+    }
+
+    for pe in &all_entities {
+        unsafe {
+            let desc: ecs_entity_desc_t = std::mem::zeroed();
+            let entity_id = ecs_entity_init(world_ptr, &desc);
+            for (comp_idx, comp_data) in &pe.components {
+                let comp_id = component_ids[*comp_idx];
+                let size = component_sizes[&comp_id];
+                if size > 0 {
+                    ecs_set_id(
+                        world_ptr,
+                        entity_id,
+                        comp_id,
+                        size,
+                        comp_data.as_ptr() as *const c_void,
+                    );
+                } else {
+                    ecs_add_id(world_ptr, entity_id, comp_id);
+                }
+            }
+        }
     }
 }
 
@@ -591,7 +621,10 @@ fn main() -> Result<()> {
             pending_systems: Vec::new(),
         },
     );
-    let resolved = process_pending(host_data, world_ptr);
+    let resolved = process_pending(host_data.clone(), world_ptr);
+    
+    // Put pending_components back into store so host_set_component can use it later
+    store.data_mut().pending_components = host_data.pending_components;
     let wasm_base = base_ptr as usize;
 
     println!("\n-- Before ---------------------------------------------------");
@@ -600,7 +633,7 @@ fn main() -> Result<()> {
     let dt = 0.016_f32;
     let entity_count = 5usize;
 
-    for frame in 0..30 {
+    for frame in 0..65 {
         let sys_results = unsafe {
             run_systems(
                 world_ptr,
@@ -612,7 +645,12 @@ fn main() -> Result<()> {
             )?
         };
 
-        let above = sys_results[2] as usize;
+        // Process any entities spawned during the system updates!
+        flush_entities(store.data_mut(), world_ptr, &resolved._component_ids, &resolved._component_sizes);
+        
+        // Update entity count based on total processed
+        let count_idx = resolved.systems.iter().position(|s| s.callback_name == "count_above_x");
+        let above = if let Some(idx) = count_idx { sys_results[idx] as usize } else { 0 };
 
         println!(
             "\n-- Frame {} ---------------------------------------------------",
