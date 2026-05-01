@@ -25,6 +25,11 @@ declare function host_register_system(
   cb_ptr: usize,
   cb_len: i32,
 ): void;
+@external("env", "host_malloc")
+declare function host_malloc(size: i32): usize;
+
+@external("env", "host_free")
+declare function host_free(ptr: usize): void;
 
 const COLS_OFFSET: usize = 16;
 const COL_STEP: usize = 8;
@@ -49,40 +54,56 @@ function setResult(iter: usize, val: i32): void {
   store<i32>(iter + 12, val);
 }
 
-const STR_BASE: usize = 0x100000;
-const DATA_SCRATCH: usize = 0x101000;
-var strNext: usize = 0;
+class ScopedAllocator {
+  private allocations: usize[] = [];
 
-function writeAscii(str: string): usize {
-  const ptr = STR_BASE + strNext;
-  for (let i: i32 = 0; i < str.length; i++) {
-    store<u8>(ptr + <usize>i, <u8>str.charCodeAt(i));
+  writeAscii(str: string): usize {
+    const ptr = host_malloc(str.length);
+    for (let i: i32 = 0; i < str.length; i++) {
+      store<u8>(ptr + <usize>i, <u8>str.charCodeAt(i));
+    }
+    this.allocations.push(ptr);
+    return ptr;
   }
-  strNext += <usize>str.length;
-  return ptr;
+
+  freeAll(): void {
+    for (let i = 0; i < this.allocations.length; i++) {
+      host_free(this.allocations[i]);
+    }
+    // Clear array just in case
+    this.allocations = [];
+  }
 }
 
 function registerComponent(name: string, size: i32, alignment: i32): i32 {
-  const p = writeAscii(name);
-  return host_register_component(p, name.length, size, alignment);
+  const scope = new ScopedAllocator();
+  const p = scope.writeAscii(name);
+  const res = host_register_component(p, name.length, size, alignment);
+  scope.freeAll();
+  return res;
 }
 
 function registerSystem(query: string, callback: string): void {
-  const qp = writeAscii(query);
-  const ql = query.length;
-  const cp = writeAscii(callback);
-  const cl = callback.length;
-  host_register_system(qp, ql, cp, cl);
+  const scope = new ScopedAllocator();
+  const qp = scope.writeAscii(query);
+  const cp = scope.writeAscii(callback);
+  host_register_system(qp, query.length, cp, callback.length);
+  scope.freeAll();
 }
 
 function spawn(posComp: i32, velComp: i32, px: f32, py: f32, vx: f32, vy: f32): void {
   const e = host_create_entity();
-  store<f32>(DATA_SCRATCH, px);
-  store<f32>(DATA_SCRATCH + 4, py);
-  host_set_component(e, posComp, DATA_SCRATCH);
-  store<f32>(DATA_SCRATCH, vx);
-  store<f32>(DATA_SCRATCH + 4, vy);
-  host_set_component(e, velComp, DATA_SCRATCH);
+  
+  const scratch = host_malloc(8); // 8 bytes for 2 floats
+  store<f32>(scratch, px);
+  store<f32>(scratch + 4, py);
+  host_set_component(e, posComp, scratch);
+  
+  store<f32>(scratch, vx);
+  store<f32>(scratch + 4, vy);
+  host_set_component(e, velComp, scratch);
+  
+  host_free(scratch);
 }
 
 export function init(): void {

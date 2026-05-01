@@ -208,6 +208,28 @@ fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
         .unwrap();
 
     linker
+        .func_wrap("env", "host_malloc", |_: wasmtime::Caller<HostData>, size: i32| -> i32 {
+            let ptr = unsafe { flecs_malloc(size as _) };
+            if ptr.is_null() {
+                return 0;
+            }
+            let base = *ARENA_BASE.get().unwrap();
+            (ptr as usize - base) as i32
+        })
+        .unwrap();
+
+    linker
+        .func_wrap("env", "host_free", |_: wasmtime::Caller<HostData>, ptr_offset: i32| {
+            if ptr_offset == 0 {
+                return;
+            }
+            let base = *ARENA_BASE.get().unwrap();
+            let actual_ptr = (base + ptr_offset as usize) as *mut c_void;
+            unsafe { flecs_free(actual_ptr) };
+        })
+        .unwrap();
+
+    linker
         .func_wrap(
             "env",
             "host_register_component",
