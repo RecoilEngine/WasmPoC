@@ -265,6 +265,16 @@ fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
                     let data = mem.data(&caller);
                     String::from_utf8_lossy(&data[np as usize..(np + nl) as usize]).into_owned()
                 };
+
+                if let Some(idx) = caller
+                    .data()
+                    .pending_components
+                    .iter()
+                    .position(|c| c.name == name)
+                {
+                    return idx as i32;
+                }
+
                 let handle = caller.data().pending_components.len() as i32;
                 caller.data_mut().pending_components.push(PendingComponent {
                     name,
@@ -345,6 +355,16 @@ fn make_linker(engine: &Engine) -> wasmtime::Linker<HostData> {
                         .into_owned();
                     (qs, cs)
                 };
+
+                if caller
+                    .data()
+                    .pending_systems
+                    .iter()
+                    .any(|s| s.query_expr == qs && s.callback_name == cs)
+                {
+                    return;
+                }
+
                 caller.data_mut().pending_systems.push(PendingSystem {
                     query_expr: qs,
                     callback_name: cs,
@@ -622,7 +642,7 @@ fn main() -> Result<()> {
         },
     );
     let resolved = process_pending(host_data.clone(), world_ptr);
-    
+
     // Put pending_components back into store so host_set_component can use it later
     store.data_mut().pending_components = host_data.pending_components;
     let wasm_base = base_ptr as usize;
@@ -647,7 +667,7 @@ fn main() -> Result<()> {
 
         // Process any entities spawned during the system updates!
         flush_entities(store.data_mut(), world_ptr, &resolved._component_ids, &resolved._component_sizes);
-        
+
         // Update entity count based on total processed
         let count_idx = resolved.systems.iter().position(|s| s.callback_name == "count_above_x");
         let above = if let Some(idx) = count_idx { sys_results[idx] as usize } else { 0 };
